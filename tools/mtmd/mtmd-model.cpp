@@ -1320,7 +1320,18 @@ struct mtmd_model_loader {
                         get_u32(KEY_ATTN_WINDOW_SIZE, hparams.attn_window_size, true);
                         hparams.preproc_min_tiles = 2;
                         if (model.proj_type == PROJECTOR_TYPE_DEEPSEEKOCR) {
-                            hparams.preproc_max_tiles = 9;
+                            // Unlimited-SVG / DeepSeek-OCR v1: upstream uses a single 2048x2048
+                            // global view (base_size=image_size=2048, crop_mode=False, no tiling).
+                            hparams.image_size = 2048;
+                            if (const char * env_size = std::getenv("LLAMA_DSOCR_IMAGE_SIZE")) {
+                                const int parsed = std::atoi(env_size);
+                                if (parsed > 0 && parsed <= 2048) {
+                                    hparams.image_size = parsed;
+                                }
+                            }
+                            hparams.warmup_image_size = hparams.image_size;
+                            hparams.preproc_min_tiles = 0;
+                            hparams.preproc_max_tiles = 0;
                             hparams.preproc_tile_size = 640;
                             // the CLIP/ViT body runs its layernorms at 1e-5 (the SAM stage uses 1e-6)
                             hparams.eps = 1e-5f;
