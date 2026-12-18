@@ -1415,7 +1415,15 @@ struct mtmd_context {
             case PROJECTOR_TYPE_DEEPSEEKOCR:
             case PROJECTOR_TYPE_DEEPSEEKOCR2:
                 {
-                    img_end = "\n"; // prevent empty batch on llama-server
+                    // DeepSeek-OCR was trained on a prompt where text follows the
+                    // image tokens directly (e.g. "<image> SVG:"). Inserting a
+                    // newline token here shifts the sequence off-distribution
+                    // and measurably degrades fidelity.
+                    // For llama-server, an empty text chunk after the image is
+                    // still valid because the server always appends a generation
+                    // prompt; callers that need the old behavior can pass
+                    // trailing text/newline explicitly.
+                    img_end = "";
                     image_preproc = std::make_unique<mtmd_image_preprocessor_deepseekocr>(models.v.get());
                     ov_img_first = false;
                 } break;
