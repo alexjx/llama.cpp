@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1627,6 +1628,20 @@ struct mtmd_model_loader {
             throw std::runtime_error(mtmd_format("%s: failed to init ggml context\n", __func__));
         }
 
+        // Leave large matrices from later blocks in RAM. The scheduler can
+        // stage them for CUDA matmuls while small vectors stay on the device.
+        int gpu_blocks = hparams.n_layer;
+        if (model.proj_type == PROJECTOR_TYPE_MUSE_GLIMMER_1_5 && !ggml_backend_buft_is_host(buft)) {
+            if (const char * value = std::getenv("MTMD_GPU_BLOCKS")) {
+                const char * end = value + std::strlen(value);
+                auto result = std::from_chars(value, end, gpu_blocks);
+                if (result.ec != std::errc() || result.ptr != end || gpu_blocks < 0 || gpu_blocks > hparams.n_layer) {
+                    throw std::runtime_error(mtmd_format("MTMD_GPU_BLOCKS must be in [0, %d]", hparams.n_layer));
+                }
+            }
+        }
+        bool stage_matrices = false;
+
         // helper function
         std::unordered_set<std::string> loaded_tensor_names;
         auto get_tensor = [&](const std::string & name, bool required = true) {
@@ -1639,13 +1654,19 @@ struct mtmd_model_loader {
                 throw std::runtime_error(mtmd_format("%s: unable to find tensor %s\n", __func__, name.c_str()));
             }
             if (cur) {
-                tensors_to_load.push_back(cur);
-                ggml_tensor * data_tensor = ggml_dup_tensor(model.ctx_data.get(), cur);
+                const bool host = stage_matrices && ggml_n_dims(cur) == 2;
+                if (host && !model.ctx_host) {
+                    model.ctx_host.reset(ggml_init(params));
+                }
+                auto * ctx = host ? model.ctx_host.get() : model.ctx_data.get();
+                ggml_tensor * data_tensor = ggml_dup_tensor(ctx, cur);
+                tensors_to_load.push_back(data_tensor);
                 ggml_set_name(data_tensor, cur->name);
                 loaded_tensor_names.insert(name);
                 cur = data_tensor;
                 // add to weight memory counter
-                model.mem_weights[ggml_backend_buft_get_device(buft)] += ggml_nbytes(cur);
+                auto * type = host ? ggml_backend_cpu_buffer_type() : buft;
+                model.mem_weights[ggml_backend_buft_get_device(type)] += ggml_nbytes(cur);
             }
             return cur;
         };
@@ -1785,6 +1806,7 @@ struct mtmd_model_loader {
         const int n_layers_to_load = has_standard_layers ? hparams.n_layer : 0;
         model.layers.resize(n_layers_to_load);
         for (int il = 0; il < n_layers_to_load; ++il) {
+            stage_matrices = il >= gpu_blocks;
             auto & layer = model.layers[il];
             // lfm3vl / lfm3a conv layers have no attention tensors
             const bool o_w_required = model.proj_type != PROJECTOR_TYPE_LFM3VL
@@ -1880,6 +1902,7 @@ struct mtmd_model_loader {
                 }
             }
         }
+        stage_matrices = false;
 
         // DAC-style residual unit: Snake, dilated conv, Snake, conv k = 1 (voxcpm2 AudioVAE)
         auto load_dac_res = [&](const std::string & q) {
@@ -4751,22 +4774,33 @@ struct mtmd_model_loader {
 
             // alloc memory and offload data
             model.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_data.get(), buft));
+            if (!model.buf) {
+                throw std::runtime_error("failed to allocate projector weights");
+            }
             ggml_backend_buffer_set_usage(model.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (model.ctx_host) {
+                model.buf_host.reset(ggml_backend_alloc_ctx_tensors_from_buft(model.ctx_host.get(), ggml_backend_cpu_buffer_type()));
+                if (!model.buf_host) {
+                    throw std::runtime_error("failed to allocate host projector weights");
+                }
+                ggml_backend_buffer_set_usage(model.buf_host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                LOG_INF("%s: %d resident vision blocks, device %.2f MiB, host %.2f MiB\n", __func__, gpu_blocks,
+                        ggml_backend_buffer_get_size(model.buf.get()) / 1048576.0,
+                        ggml_backend_buffer_get_size(model.buf_host.get()) / 1048576.0);
+            }
             // read the weight from file
             if (!no_alloc) {
                 size_t data_loaded = 0;
-                for (auto & t : tensors_to_load) {
-                    ggml_tensor * cur = ggml_get_tensor(model.ctx_data.get(), t->name);
-                    GGML_ASSERT(cur && "tensor not found in ctx_data");
-                    auto it_off = tensor_offset.find(t->name);
+                for (auto * cur : tensors_to_load) {
+                    auto it_off = tensor_offset.find(cur->name);
                     GGML_ASSERT(it_off != tensor_offset.end() && "no offset for tensor");
                     const size_t offset = it_off->second;
                     fin.seekg(offset, std::ios::beg);
                     if (!fin) {
-                        throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, t->name));
+                        throw std::runtime_error(mtmd_format("%s: failed to seek for tensor %s\n", __func__, cur->name));
                     }
                     size_t num_bytes = ggml_nbytes(cur);
-                    if (ggml_backend_buft_is_host(buft)) {
+                    if (ggml_backend_buffer_is_host(cur->buffer)) {
                         // for the CPU and Metal backend, we can read directly into the tensor
                         fin.read(reinterpret_cast<char *>(cur->data), num_bytes);
                     } else {
