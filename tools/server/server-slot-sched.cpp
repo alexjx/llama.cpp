@@ -73,7 +73,8 @@ namespace fs = std::filesystem;
 static const char * FILE_EXT     = ".cache";
 static const char * FILE_EXT_TMP = ".tmp";
 
-// of any compat id, other files in the directory are left alone
+// files with a compat id other than this server's are removed: a changed
+// compat id (build, model, draft, or cache layout) makes them unreadable
 static const std::regex re_file_name("[0-9a-f]{16}-[0-9a-f]{32}\\.cache");
 static const std::regex re_file_name_tmp("[0-9a-f]{16}-[0-9a-f]{32}\\.cache\\.tmp");
 
@@ -203,6 +204,15 @@ void server_prompt_cache_disk::refresh() {
         }
 
         if (!std::regex_match(name, re_file_name)) {
+            continue;
+        }
+
+        // validate on start: a file from another compat id can never be
+        // loaded by this server, so reclaim the space instead of leaving
+        // it behind as an unused "other file"
+        if (!string_starts_with(name, compat + "-")) {
+            SRV_INF("removing stale disk cache file '%s' (different compat id)\n", name.c_str());
+            fs::remove(file.path(), ec);
             continue;
         }
 
