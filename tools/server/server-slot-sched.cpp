@@ -190,6 +190,9 @@ void server_prompt_cache_disk::refresh() {
     entries.clear();
 
     std::error_code ec;
+    // collect removals and delete them after the scan: removing entries
+    // while iterating a directory can skip the next entry
+    std::vector<std::pair<fs::path, std::string>> stale;
     for (const auto & file : fs::directory_iterator(dir, ec)) {
         if (!file.is_regular_file(ec)) {
             continue;
@@ -199,7 +202,7 @@ void server_prompt_cache_disk::refresh() {
 
         // a file is written under the lock, so this one was left by a server that was killed
         if (std::regex_match(name, re_file_name_tmp)) {
-            fs::remove(file.path(), ec);
+            stale.emplace_back(file.path(), name);
             continue;
         }
 
@@ -211,8 +214,7 @@ void server_prompt_cache_disk::refresh() {
         // loaded by this server, so reclaim the space instead of leaving
         // it behind as an unused "other file"
         if (!string_starts_with(name, compat + "-")) {
-            SRV_INF("removing stale disk cache file '%s' (different compat id)\n", name.c_str());
-            fs::remove(file.path(), ec);
+            stale.emplace_back(file.path(), name);
             continue;
         }
 
@@ -258,6 +260,16 @@ void server_prompt_cache_disk::refresh() {
     entries.sort([](const auto & a, const auto & b) {
         return a.t_used < b.t_used;
     });
+
+    for (const auto & [path, name] : stale) {
+        if (std::regex_match(name, re_file_name_tmp)) {
+            SRV_INF("removing incomplete disk cache file '%s' (left by a killed server)\n", name.c_str());
+        } else {
+            SRV_INF("removing stale disk cache file '%s' (different compat id)\n", name.c_str());
+        }
+        fs::remove(path, ec);
+    }
+
     dir_mtime = fs::last_write_time(dir, ec);
 }
 
